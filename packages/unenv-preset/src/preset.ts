@@ -82,6 +82,7 @@ export function getCloudflarePreset({
 	const streamWrapOverrides = getStreamWrapOverrides(compat);
 	const replOverrides = getReplOverrides(compat);
 	const processOverrides = getProcessOverrides(compat);
+	const readlineOverrides = getReadlineOverrides(compat);
 
 	// "dynamic" as they depend on the compatibility date and flags
 	const dynamicNativeModules = [
@@ -103,6 +104,7 @@ export function getCloudflarePreset({
 		...streamWrapOverrides.nativeModules,
 		...replOverrides.nativeModules,
 		...processOverrides.nativeModules,
+		...readlineOverrides.nativeModules,
 	];
 
 	// "dynamic" as they depend on the compatibility date and flags
@@ -124,6 +126,7 @@ export function getCloudflarePreset({
 		...streamWrapOverrides.hybridModules,
 		...replOverrides.hybridModules,
 		...processOverrides.hybridModules,
+		...readlineOverrides.hybridModules,
 	];
 
 	return {
@@ -901,4 +904,40 @@ function hasFetchIterableFixes({
 		!adjustmentDisabledByFlag;
 
 	return adjustmentEnabled;
+}
+
+/**
+ * Returns the overrides for `node:readline` and `node:readline/promises` (unenv or workerd)
+ *
+ * The native readline implementation:
+ * - is experimental and has no default enable date
+ * - can be enabled with the "enable_nodejs_readline_module" flag
+ * - can be disabled with the "disable_nodejs_readline_module" flag
+ */
+function getReadlineOverrides({
+	compatibilityFlags,
+}: {
+	compatibilityDate: string;
+	compatibilityFlags: string[];
+}): { nativeModules: string[]; hybridModules: string[] } {
+	const disabledByFlag = compatibilityFlags.includes(
+		"disable_nodejs_readline_module"
+	);
+
+	const enabledByFlag =
+		compatibilityFlags.includes("enable_nodejs_readline_module") &&
+		compatibilityFlags.includes("experimental");
+
+	const enabled = enabledByFlag && !disabledByFlag;
+
+	// When enabled, use the native `readline` and `readline/promises` modules from workerd
+	return enabled
+		? {
+				nativeModules: ["readline", "readline/promises"],
+				hybridModules: [],
+			}
+		: {
+				nativeModules: [],
+				hybridModules: [],
+			};
 }

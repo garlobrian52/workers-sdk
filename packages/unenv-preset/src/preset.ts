@@ -82,6 +82,7 @@ export function getCloudflarePreset({
 	const streamWrapOverrides = getStreamWrapOverrides(compat);
 	const replOverrides = getReplOverrides(compat);
 	const processOverrides = getProcessOverrides(compat);
+	const ttyOverrides = getTtyOverrides(compat);
 
 	// "dynamic" as they depend on the compatibility date and flags
 	const dynamicNativeModules = [
@@ -103,6 +104,7 @@ export function getCloudflarePreset({
 		...streamWrapOverrides.nativeModules,
 		...replOverrides.nativeModules,
 		...processOverrides.nativeModules,
+		...ttyOverrides.nativeModules,
 	];
 
 	// "dynamic" as they depend on the compatibility date and flags
@@ -124,6 +126,7 @@ export function getCloudflarePreset({
 		...streamWrapOverrides.hybridModules,
 		...replOverrides.hybridModules,
 		...processOverrides.hybridModules,
+		...ttyOverrides.hybridModules,
 	];
 
 	return {
@@ -901,4 +904,40 @@ function hasFetchIterableFixes({
 		!adjustmentDisabledByFlag;
 
 	return adjustmentEnabled;
+}
+
+/**
+ * Returns the overrides for `node:tty` (unenv or workerd)
+ *
+ * The native tty implementation:
+ * - is experimental and has no default enable date
+ * - can be enabled with the "enable_nodejs_tty_module" flag
+ * - can be disabled with the "disable_nodejs_tty_module" flag
+ */
+function getTtyOverrides({
+	compatibilityFlags,
+}: {
+	compatibilityDate: string;
+	compatibilityFlags: string[];
+}): { nativeModules: string[]; hybridModules: string[] } {
+	const disabledByFlag = compatibilityFlags.includes(
+		"disable_nodejs_tty_module"
+	);
+
+	const enabledByFlag =
+		compatibilityFlags.includes("enable_nodejs_tty_module") &&
+		compatibilityFlags.includes("experimental");
+
+	const enabled = enabledByFlag && !disabledByFlag;
+
+	// When enabled, use the native `tty` module from workerd
+	return enabled
+		? {
+				nativeModules: ["tty"],
+				hybridModules: [],
+			}
+		: {
+				nativeModules: [],
+				hybridModules: [],
+			};
 }

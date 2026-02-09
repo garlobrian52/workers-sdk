@@ -1,6 +1,8 @@
+;
 // eslint-disable-next-line workers-sdk/no-vitest-import-expect -- see #12346
 import { expect, test } from "vitest";
 import { parseRedirects } from "../configuration/parseRedirects";
+
 
 test("parseRedirects should handle a single rule", () => {
 	const input = `/a /b 301`;
@@ -348,7 +350,7 @@ test("parseRedirects should support inline comments with multiple hashes in URL 
 test("parseRedirects should accept a line when only the comment causes it to exceed max line length", () => {
 	const maxLineLength = 20;
 	expect(() =>
-		parseRedirects(`/a /b 301  ${"x".repeat(maxLineLength)}`)
+		parseRedirects(`/a /b 301 # ${"x".repeat(maxLineLength)}`)
 	).not.toThrow();
 });
 

@@ -13,7 +13,12 @@ import * as format from "../../deployment-bundle/guess-worker-format";
 import { clearOutputFilePath } from "../../output";
 import { mockAccountId, mockApiToken } from "../helpers/mock-account-id";
 import { mockConsoleMethods } from "../helpers/mock-console";
-import { clearDialogs, mockConfirm, mockPrompt } from "../helpers/mock-dialogs";
+import {
+	clearDialogs,
+	mockConfirm,
+	mockPrompt,
+	mockSelect,
+} from "../helpers/mock-dialogs";
 import { useMockIsTTY } from "../helpers/mock-istty";
 import { runInTempDir } from "../helpers/run-in-tmp";
 import { runWrangler } from "../helpers/run-wrangler";
@@ -108,6 +113,7 @@ describe("autoconfig (deploy)", () => {
 					projectPath: process.cwd(),
 					workerName: "my-worker",
 					framework: new Static({ id: "static", name: "Static" }),
+					outputDir: "./public",
 				})
 			);
 		const runSpy = vi.spyOn(run, "runAutoConfig");
@@ -133,6 +139,42 @@ describe("autoconfig (deploy)", () => {
 		await runDeploy("--x-autoconfig");
 
 		expect(getDetailsSpy).toHaveBeenCalled();
+		expect(runSpy).not.toHaveBeenCalled();
+	});
+
+	it("should warn and prompt when Pages project is detected", async () => {
+		vi.spyOn(details, "getDetailsForAutoConfig").mockImplementationOnce(() =>
+			Promise.resolve({
+				configured: false,
+				projectPath: process.cwd(),
+				workerName: "my-worker",
+				framework: {
+					id: "cloudflare-pages",
+					name: "Cloudflare Pages",
+					autoConfigSupported: false,
+					configure: async () => ({ wranglerConfig: {} }),
+					isConfigured: () => false,
+				},
+				outputDir: "public",
+			})
+		);
+		const runSpy = vi.spyOn(run, "runAutoConfig");
+
+		// User declines to proceed
+		mockConfirm({
+			text: "Are you sure that you want to proceed?",
+			result: false,
+		});
+
+		// Should not throw - just return early
+		await runWrangler("deploy --x-autoconfig");
+
+		// Should show warning about Pages project
+		expect(std.warn).toContain(
+			"It seems that you have run `wrangler deploy` on a Pages project"
+		);
+
+		// Should NOT run autoconfig since it's a Pages project
 		expect(runSpy).not.toHaveBeenCalled();
 	});
 
@@ -273,6 +315,10 @@ describe("autoconfig (deploy)", () => {
 				text: "What do you want to name your Worker?",
 				result: "edited-worker-name",
 			});
+			mockSelect({
+				text: "What framework is your application using?",
+				result: "static",
+			});
 			mockPrompt({
 				text: "What directory contains your applications' output/asset files?",
 				result: "dist",
@@ -379,7 +425,57 @@ describe("autoconfig (deploy)", () => {
 					outputDir: "",
 				})
 			).rejects.toThrowErrorMatchingInlineSnapshot(
-				`[Error: Cannot configure project without an output directory]`
+				`[AssertionError: The Output Directory is unexpectedly missing]`
+			);
+		});
+
+		it("errors with Pages-specific message when framework is cf-pages", async () => {
+			mockConfirm({
+				text: "Do you want to modify these settings?",
+				result: false,
+			});
+
+			await expect(
+				run.runAutoConfig({
+					projectPath: process.cwd(),
+					configured: false,
+					framework: {
+						id: "cloudflare-pages",
+						name: "Cloudflare Pages",
+						autoConfigSupported: false,
+						configure: async () => ({ wranglerConfig: {} }),
+						isConfigured: () => false,
+					},
+					workerName: "my-worker",
+					outputDir: "dist",
+				})
+			).rejects.toThrowErrorMatchingInlineSnapshot(
+				`[Error: The target project seems to be using Cloudflare Pages. Automatically migrating from a Pages project to a Workers one is not yet supported.]`
+			);
+		});
+
+		it("errors with generic message when unsupported framework is not cf-pages", async () => {
+			mockConfirm({
+				text: "Do you want to modify these settings?",
+				result: false,
+			});
+
+			await expect(
+				run.runAutoConfig({
+					projectPath: process.cwd(),
+					configured: false,
+					framework: {
+						id: "some-unsupported",
+						name: "Some Unsupported Framework",
+						autoConfigSupported: false,
+						configure: async () => ({ wranglerConfig: {} }),
+						isConfigured: () => false,
+					},
+					workerName: "my-worker",
+					outputDir: "dist",
+				})
+			).rejects.toThrowErrorMatchingInlineSnapshot(
+				`[Error: The detected framework ("Some Unsupported Framework") cannot be automatically configured.]`
 			);
 		});
 	});

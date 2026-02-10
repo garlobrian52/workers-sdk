@@ -53,7 +53,7 @@ export function parseRedirects(
 			invalid.push({
 				message: `Ignoring line ${
 					i + 1
-				} as it exceeds the maximum allowed length of ${maxLineLength}.`,
+				} as the redirect directive exceeds the maximum allowed length of ${maxLineLength}.`,
 			});
 			continue;
 		}

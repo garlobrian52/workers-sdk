@@ -99,7 +99,7 @@ test(`parseRedirects should reject lines longer than ${maxLineLength} chars`, ()
 		rules: [{ from: "/a", status: 302, to: "/b", lineNumber: 3 }],
 		invalid: [
 			{
-				message: `Ignoring line 7 as it exceeds the maximum allowed length of ${maxLineLength}.`,
+				message: `Ignoring line 7 as the redirect directive exceeds the maximum allowed length of ${maxLineLength}.`,
 			},
 		],
 	});

@@ -347,9 +347,13 @@ test("parseRedirects should support inline comments with multiple hashes in URL 
 
 test("parseRedirects should accept a line when only the comment causes it to exceed max line length", () => {
 	const maxLineLength = 20;
-	expect(() =>
-		parseRedirects(`/a /b 301 # ${"x".repeat(maxLineLength)}`)
-	).not.toThrow();
+	const result = parseRedirects(`/a /b 301 # ${"x".repeat(maxLineLength)}`, {
+		maxLineLength,
+	});
+	expect(result).toEqual({
+		rules: [{ from: "/a", status: 301, to: "/b", lineNumber: 1 }],
+		invalid: [],
+	});
 });
 
 test("parseRedirects should support custom limits", () => {

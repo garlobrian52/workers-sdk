@@ -102,6 +102,11 @@ type Props = {
 	entry: Entry;
 	rules: Config["rules"];
 	name: string;
+	/**
+	 * Pre-resolved flat bindings. When provided, bypasses getBindings(config).
+	 * Used by the programmatic config path where bindings are already in flat format.
+	 */
+	resolvedBindings?: NonNullable<StartDevWorkerInput["bindings"]>;
 	env: string | undefined;
 	compatibilityDate: string | undefined;
 	compatibilityFlags: string[] | undefined;
@@ -363,6 +368,23 @@ Update them to point to this script instead?`;
 	});
 
 	return domains.map((domain) => renderRoute(domain));
+}
+
+/**
+ * Merge CLI-provided vars into pre-resolved flat bindings.
+ */
+function mergeCliVars(
+	bindings: NonNullable<StartDevWorkerInput["bindings"]>,
+	vars: Record<string, string> | undefined
+): NonNullable<StartDevWorkerInput["bindings"]> {
+	if (!vars || Object.keys(vars).length === 0) {
+		return bindings;
+	}
+	const merged = { ...bindings };
+	for (const [key, value] of Object.entries(vars)) {
+		merged[key] = { type: "plain_text", value };
+	}
+	return merged;
 }
 
 /**

@@ -36,7 +36,7 @@ const CONFIG_FILE_NAMES = [
  */
 export function isProgrammaticConfigPath(
 	configPath: string | undefined
-): boolean {
+): configPath is string {
 	if (!configPath) return false;
 	return configPath.endsWith(".ts") || configPath.endsWith(".js");
 }

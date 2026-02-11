@@ -455,6 +455,7 @@ export const deployCommand = createCommand({
 
 		const { sourceMapSize, versionId, workerTag, targets } = await deploy({
 			config,
+			resolvedBindings,
 			accountId,
 			name,
 			rules: getRules(config),

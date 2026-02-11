@@ -1,15 +1,19 @@
+import path from "node:path";
 import {
 	defaultWranglerConfig,
 	experimental_readRawConfig,
 	FatalError,
 	getWranglerHideBanner,
 	isProgrammaticConfigPath,
+	loadProgrammaticConfig,
+	resolveWranglerConfigPath,
 	UserError,
 } from "@cloudflare/workers-utils";
 import chalk from "chalk";
 import { fetchResult } from "../cfetch";
 import { createCloudflareClient } from "../cfetch/internal";
 import { readConfig } from "../config";
+import { workerConfigToConfig } from "../config/from-worker-config";
 import { run } from "../experimental-flags";
 import { logger } from "../logger";
 import { getMetricsDispatcher } from "../metrics";
@@ -30,10 +34,12 @@ import { demandSingleValue } from "./helpers";
 import type { CommonYargsArgv, SubHelp } from "../yargs-types";
 import type {
 	HandlerArgs,
+	HandlerContext,
 	InternalCommandDefinition,
 	InternalDefinition,
 	NamedArgDefinitions,
 } from "./types";
+import type { Config } from "@cloudflare/workers-utils";
 import type { PositionalOptions } from "yargs";
 
 /**
@@ -183,14 +189,43 @@ function createHandler(def: InternalCommandDefinition, argv: string[]) {
 					};
 
 			await run(experimentalFlags, async () => {
-				const config =
-					def.behaviour?.provideConfig ?? true
-						? readConfig(args, {
-								hideWarnings: !(def.behaviour?.printConfigWarnings ?? true),
-								useRedirectIfAvailable:
-									def.behaviour?.useConfigRedirectIfAvailable,
-							})
-						: defaultWranglerConfig;
+				let config: Config;
+				let resolvedBindings: HandlerContext["resolvedBindings"];
+				if (!(def.behaviour?.provideConfig ?? true)) {
+					config = defaultWranglerConfig;
+				} else {
+					// Check if the config path is a programmatic config (.ts/.js)
+					const { configPath } = resolveWranglerConfigPath(
+						{ config: args.config },
+						{
+							useRedirectIfAvailable:
+								def.behaviour?.useConfigRedirectIfAvailable,
+						}
+					);
+
+					if (isProgrammaticConfigPath(configPath)) {
+						// Programmatic config: load the WorkerConfig and convert to Config
+						const { workerConfig } = await loadProgrammaticConfig({
+							configPath,
+							env: "env" in args ? (args.env as string | undefined) : undefined,
+							tmpDir: path.join(path.dirname(configPath), ".wrangler", "tmp"),
+						});
+						const result = workerConfigToConfig(
+							workerConfig,
+							configPath,
+							"env" in args ? (args.env as string | undefined) : undefined
+						);
+						config = result.config;
+						resolvedBindings = result.resolvedBindings;
+					} else {
+						// Static config (TOML/JSON/JSONC): use existing readConfig
+						config = readConfig(args, {
+							hideWarnings: !(def.behaviour?.printConfigWarnings ?? true),
+							useRedirectIfAvailable:
+								def.behaviour?.useConfigRedirectIfAvailable,
+						});
+					}
+				}
 
 				const dispatcher = getMetricsDispatcher({
 					sendMetrics: config.send_metrics,
@@ -200,7 +235,12 @@ function createHandler(def: InternalCommandDefinition, argv: string[]) {
 				});
 
 				if (def.behaviour?.warnIfMultipleEnvsConfiguredButNoneSpecified) {
-					if (!("env" in args) && config.configPath) {
+					// Programmatic configs don't have environment sections, so skip this check
+					if (
+						!("env" in args) &&
+						config.configPath &&
+						!isProgrammaticConfigPath(config.configPath)
+					) {
 						const { rawConfig } = experimental_readRawConfig(
 							{
 								config: config.configPath,
@@ -245,6 +285,7 @@ function createHandler(def: InternalCommandDefinition, argv: string[]) {
 					const result = await def.handler(args, {
 						sdk: createCloudflareClient(config),
 						config,
+						resolvedBindings,
 						errors: { UserError, FatalError },
 						logger,
 						fetchResult,

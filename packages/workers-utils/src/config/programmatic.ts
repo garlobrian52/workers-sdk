@@ -11,6 +11,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import type { StartDevWorkerInput } from "../types";
 import type { BuildContext } from "esbuild";
@@ -85,9 +86,12 @@ export type WorkerConfigFn = (
 
 /**
  * Helper function to define a worker configuration with type safety.
+ * Accepts either a config object directly or a function that returns one.
  */
-export function defineConfig(fn: WorkerConfigFn): WorkerConfigFn {
-	return fn;
+export function defineConfig(
+	input: WorkerConfig | WorkerConfigFn
+): WorkerConfig | WorkerConfigFn {
+	return input;
 }
 
 export interface LoadProgrammaticConfigOptions {
@@ -149,23 +153,27 @@ export async function loadProgrammaticConfig(
 		});
 
 		// Import the bundled config
-		// Use file:// URL for cross-platform compatibility
-		const fileUrl = `file://${tmpFile}`;
+		// Use pathToFileURL for cross-platform compatibility (handles Windows drive letters)
+		const fileUrl = pathToFileURL(tmpFile).href;
 		const module = await import(fileUrl);
 
-		// Get the default export (should be the config function)
-		const configFn = module.default;
+		// Get the default export (config function or config object)
+		const configExport = module.default;
 
-		if (typeof configFn !== "function") {
+		let workerConfig: WorkerConfig;
+		if (typeof configExport === "function") {
+			// Config function — execute with context
+			const ctx: WorkerConfigContext = { env };
+			workerConfig = await configExport(ctx);
+		} else if (configExport && typeof configExport === "object") {
+			// Plain config object
+			workerConfig = configExport;
+		} else {
 			throw new Error(
-				`Config file must export a function as default export. ` +
-					`Got ${typeof configFn}. Use: export default defineConfig(() => ({ ... }))`
+				`Config file must export a function or object as default export. ` +
+					`Got ${typeof configExport}. Use: export default defineConfig({ ... })`
 			);
 		}
-
-		// Create context and execute the config function
-		const ctx: WorkerConfigContext = { env };
-		const workerConfig = await configFn(ctx);
 
 		// Validate the config has required fields
 		validateWorkerConfig(workerConfig, configPath);
@@ -307,23 +315,25 @@ export async function watchProgrammaticConfig(
 				try {
 					// Import the rebuilt config
 					// Add cache-busting query to force re-import
-					const fileUrl = `file://${tmpFile}?t=${Date.now()}`;
+					const fileUrl = `${pathToFileURL(tmpFile).href}?t=${Date.now()}`;
 					const module = await import(fileUrl);
 
 					// Check if this load was aborted (newer build came in)
 					if (signal.aborted) return;
 
-					const configFn = module.default;
-					if (typeof configFn !== "function") {
+					const configExport = module.default;
+					let workerConfig: WorkerConfig;
+					if (typeof configExport === "function") {
+						const configCtx: WorkerConfigContext = { env };
+						workerConfig = await configExport(configCtx);
+					} else if (configExport && typeof configExport === "object") {
+						workerConfig = configExport;
+					} else {
 						throw new Error(
-							`Config file must export a function as default export. ` +
-								`Got ${typeof configFn}. Use: export default defineConfig(() => ({ ... }))`
+							`Config file must export a function or object as default export. ` +
+								`Got ${typeof configExport}. Use: export default defineConfig({ ... })`
 						);
 					}
-
-					// Execute the config function
-					const configCtx: WorkerConfigContext = { env };
-					const workerConfig = await configFn(configCtx);
 
 					// Check again after async config function execution
 					if (signal.aborted) return;

@@ -274,7 +274,7 @@ export type BinaryFile = File<Uint8Array>; // Note: Node's `Buffer`s are instanc
 type QueueConsumer = NonNullable<Config["queues"]["consumers"]>[number];
 
 export type Trigger =
-	| { type: "workers.dev" }
+	| { type: "workers.dev"; enabled?: boolean; previews?: boolean }
 	| { type: "route"; pattern: string } // SimpleRoute
 	| ({ type: "route" } & ZoneIdRoute)
 	| ({ type: "route" } & ZoneNameRoute)
@@ -477,6 +477,8 @@ export interface StartDevWorkerInput {
 		nodejsCompatMode?: Hook<NodeJSCompatMode, [Config]>;
 
 		moduleRoot?: string;
+		/** Preserve original file names in bundled modules. */
+		preserveFileNames?: boolean;
 	};
 
 	/** Options applying to the worker's development preview environment. */
@@ -537,6 +539,26 @@ export interface StartDevWorkerInput {
 	};
 	unsafe?: Omit<CfUnsafe, "bindings">;
 	assets?: string;
+
+	/** Options applying to the worker's deployment. Does not affect dev. */
+	deploy?: {
+		/** Send Trace Events from this Worker to Workers Logpush. */
+		logpush?: boolean;
+		/** Smart placement configuration for the Worker. */
+		placement?: CfPlacement;
+		/** CPU and subrequest limits for the Worker. */
+		limits?: CfUserLimits;
+		/** Observability configuration for the Worker. */
+		observability?: Observability;
+		/** Include source maps when uploading this Worker. */
+		uploadSourceMaps?: boolean;
+		/**
+		 * When true, environment variables are not deleted before deployment.
+		 * If you set variables via the dashboard you probably want this enabled.
+		 * Secrets are never deleted by deployments.
+		 */
+		keepVars?: boolean;
+	};
 
 	experimental?: {
 		tailLogs: boolean;

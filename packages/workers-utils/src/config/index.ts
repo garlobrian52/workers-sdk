@@ -141,13 +141,17 @@ export const experimental_readRawConfig = (
 	const { configPath, userConfigPath, deployConfigPath, redirected } =
 		resolveWranglerConfigPath(args, options);
 
-	// Programmatic configs are handled separately via loadProgrammaticConfig()
-	// in the ConfigController. They should never reach this code path.
+	// Programmatic configs (.ts/.js) are loaded separately via loadProgrammaticConfig().
+	// Return empty rawConfig here — the caller is responsible for detecting programmatic
+	// configs and loading them appropriately.
 	if (isProgrammaticConfigPath(configPath)) {
-		throw new Error(
-			`Programmatic config files (${path.basename(configPath ?? "")}) cannot be read as raw config. ` +
-				`Use loadProgrammaticConfig() instead.`
-		);
+		return {
+			rawConfig: {},
+			configPath,
+			userConfigPath,
+			deployConfigPath,
+			redirected,
+		};
 	}
 
 	const rawConfig = parseRawConfigFile(configPath ?? "");

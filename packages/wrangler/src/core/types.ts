@@ -3,7 +3,12 @@ import type { ExperimentalFlags } from "../experimental-flags";
 import type { Logger } from "../logger";
 import type { CommonYargsOptions, RemoveIndex } from "../yargs-types";
 import type { Teams } from "./teams";
-import type { Config, FatalError, UserError } from "@cloudflare/workers-utils";
+import type {
+	Config,
+	FatalError,
+	StartDevWorkerInput,
+	UserError,
+} from "@cloudflare/workers-utils";
 import type Cloudflare from "cloudflare";
 import type {
 	ArgumentsCamelCase,
@@ -101,6 +106,13 @@ export type HandlerContext = {
 	 * The wrangler config file read from disk and parsed.
 	 */
 	config: Config;
+	/**
+	 * Pre-resolved flat bindings from programmatic config (cf.config.ts).
+	 * When present, commands should use these instead of extracting bindings
+	 * from Config's per-type arrays, avoiding a round-trip conversion.
+	 * Undefined when using static config (TOML/JSON).
+	 */
+	resolvedBindings?: NonNullable<StartDevWorkerInput["bindings"]>;
 	/**
 	 * The logger instance provided to the command implementor as a convenience.
 	 */

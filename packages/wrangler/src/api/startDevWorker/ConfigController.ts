@@ -652,6 +652,7 @@ export class ConfigController extends Controller {
 			if (isProgrammaticConfigPath(configPath)) {
 				// Programmatic config (.ts/.js): load it and merge into input directly.
 				// This bypasses the RawConfig → Config pipeline entirely.
+				const resolvedConfigPath = configPath; // capture narrowed type
 				let workerConfig: WorkerConfig;
 				if (preloadedWorkerConfig) {
 					// Config was already loaded by the watcher — reuse it
@@ -659,11 +660,11 @@ export class ConfigController extends Controller {
 				} else {
 					// Initial load or non-watcher path — load from disk
 					const configTmpDir = getWranglerTmpDir(
-						path.dirname(configPath!),
+						path.dirname(resolvedConfigPath),
 						"cf-config"
 					);
 					({ workerConfig } = await loadProgrammaticConfig({
-						configPath: configPath!,
+						configPath: resolvedConfigPath,
 						env: input.env,
 						tmpDir: configTmpDir.path,
 					}));

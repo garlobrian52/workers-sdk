@@ -1,4 +1,8 @@
 import assert from "node:assert";
+import {
+	convertConfigToBindings,
+	convertWorkerMetadataBindingsToFlatBindings,
+} from "../api/startDevWorker/utils";
 import { getSubdomainValuesAPIMock } from "../triggers/deploy";
 import {
 	diffJsonObjects,
@@ -6,238 +10,201 @@ import {
 	isNonDestructive,
 } from "../utils/diff-json";
 import type { JsonLike } from "../utils/diff-json";
+import type { fetchWorkerConfig } from "../utils/download-worker-config";
 import type {
+	Binding,
+	CfTailConsumer,
 	Config,
-	ConfigBindingFieldName,
+	Observability,
 	RawConfig,
+	Route,
+	Trigger,
 } from "@cloudflare/workers-utils";
 
-// Exhaustive map of all binding keys in CfWorkerInit["bindings"].
-// When a new binding type is added, TypeScript will error here until it is handled.
-const reorderableBindings = {
-	// Top-level binding arrays
-	kv_namespaces: true,
-	r2_buckets: true,
-	d1_databases: true,
-	services: true,
-	send_email: true,
-	vectorize: true,
-	hyperdrive: true,
-	workflows: true,
-	dispatch_namespaces: true,
-	mtls_certificates: true,
-	pipelines: true,
-	secrets_store_secrets: true,
-	ratelimits: true,
-	analytics_engine_datasets: true,
-	unsafe_hello_world: true,
-	worker_loaders: true,
-	vpc_services: true,
-
-	// Wrapper objects containing binding arrays
-	durable_objects: true,
-	queues: true,
-	logfwdr: true,
-
-	// Non-array bindings (nothing to reorder)
-	vars: false,
-	wasm_modules: false,
-	text_blobs: false,
-	data_blobs: false,
-	browser: false,
-	ai: false,
-	images: false,
-	media: false,
-	version_metadata: false,
-	unsafe: false,
-	assets: false,
-} satisfies Record<ConfigBindingFieldName, boolean>;
-
-/** Extracts the keys of T whose values are `true` */
-type ReorderableKeys<T extends Record<string, boolean>> = {
-	[K in keyof T]: T[K] extends true ? K : never;
-}[keyof T];
+// ============================================================================
+// DeployableConfig: canonical format for deploy comparison
+// ============================================================================
 
 /**
- * Object representing the difference of two configuration objects.
- */
-type ConfigDiff = {
-	/** The actual (raw) computed diff of the two objects */
-	diff: Record<string, JsonLike> | null;
-	/**
-	 * Flag indicating whether the difference includes some destructive changes.
-	 *
-	 * In other words, if the second config is not applying any change or only adding options, such diff is considered non destructive, on the other hand if the config is removing or modifying values it is considered destructive instead.
-	 */
-	nonDestructive: boolean;
-};
-
-/**
- * Computes the difference between a remote representation of a Worker's config and a local configuration.
+ * Deploy-relevant configuration in canonical WorkerConfig shape.
+ * Both local config (Config/WorkerConfig) and remote API responses are
+ * normalized to this format before comparison.
  *
- * @param remoteConfig The remote representation of a Worker's config
- * @param localResolvedConfig The local (resolved) config
- * @returns Object containing the diffing information
+ * Uses flat bindings (Record<string, Binding>) keyed by binding name —
+ * the same format as WorkerConfig.env / StartDevWorkerInput.bindings.
  */
-export function getRemoteConfigDiff(
-	remoteConfig: RawConfig,
-	localResolvedConfig: Config
-): ConfigDiff {
-	const normalizedLocalConfig =
-		normalizeLocalResolvedConfigAsRemote(localResolvedConfig);
-	const normalizedRemoteConfig = normalizeRemoteConfigAsResolvedLocal(
-		remoteConfig,
-		normalizedLocalConfig
+export interface DeployableConfig {
+	name?: string;
+	env?: Record<string, Binding>;
+	triggers?: Trigger[];
+	compatibilityDate?: string;
+	compatibilityFlags?: string[];
+	tailConsumers?: CfTailConsumer[];
+	deploy?: {
+		observability?: Observability;
+		placement?: Config["placement"];
+		limits?: Config["limits"];
+	};
+}
+
+// ============================================================================
+// Converters: Config / API → DeployableConfig
+// ============================================================================
+
+/**
+ * Local-only fields that exist on config bindings but not in remote API
+ * responses. Stripped before comparison to prevent false diffs.
+ */
+const LOCAL_ONLY_BINDING_FIELDS = [
+	"remote",
+	"preview_id",
+	"preview_database_id",
+	"preview_bucket_name",
+] as const;
+
+function stripLocalOnlyBindingFields(
+	bindings: Record<string, Binding>
+): Record<string, Binding> {
+	const result: Record<string, Binding> = {};
+	for (const [name, binding] of Object.entries(bindings)) {
+		const cleaned = { ...binding } as Record<string, unknown>;
+		for (const field of LOCAL_ONLY_BINDING_FIELDS) {
+			delete cleaned[field];
+		}
+		result[name] = cleaned as Binding;
+	}
+	return result;
+}
+
+/**
+ * Convert a resolved local Config into the canonical DeployableConfig format.
+ */
+export function configToDeployable(
+	config: Config,
+	allRoutes?: Route[]
+): DeployableConfig {
+	const routes = allRoutes ?? config.routes ?? [];
+	const subdomainValues = getSubdomainValuesAPIMock(
+		config.workers_dev,
+		config.preview_urls,
+		routes
 	);
 
-	const diff = diffJsonObjects(
-		normalizedRemoteConfig as unknown as Record<string, JsonLike>,
-		normalizedLocalConfig as unknown as Record<string, JsonLike>
-	);
+	const triggers: Trigger[] = [];
+
+	triggers.push({
+		type: "workers.dev",
+		enabled: subdomainValues.workers_dev,
+		previews: subdomainValues.preview_urls,
+	});
+
+	for (const route of routes) {
+		if (typeof route === "string") {
+			triggers.push({ type: "route", pattern: route });
+		} else {
+			triggers.push({ type: "route", ...route });
+		}
+	}
+
+	for (const cron of config.triggers?.crons ?? []) {
+		triggers.push({ type: "cron", cron });
+	}
+
+	const flatBindings = convertConfigToBindings(config, {
+		usePreviewIds: false,
+	});
 
 	return {
-		diff,
-		nonDestructive: isNonDestructive(diff),
+		name: config.name,
+		env: stripLocalOnlyBindingFields(flatBindings),
+		triggers,
+		compatibilityDate: config.compatibility_date,
+		compatibilityFlags: config.compatibility_flags,
+		tailConsumers: config.tail_consumers,
+		deploy: {
+			observability: normalizeObservability(config.observability),
+			placement: config.placement,
+			limits: config.limits,
+		},
 	};
 }
 
 /**
- * Normalized a local (resolved) config object so that it can be compared against
- * the remote config object. This mainly means resolving and setting defaults to
- * the local configuration to match the values in the remote one.
- *
- * @param localResolvedConfig The local (resolved) config object to normalize
- * @returns The normalized config
+ * The return type of fetchWorkerConfig.
  */
-function normalizeLocalResolvedConfigAsRemote(
-	localResolvedConfig: Config
-): Config {
-	const subdomainValues = getSubdomainValuesAPIMock(
-		localResolvedConfig.workers_dev,
-		localResolvedConfig.preview_urls,
-		localResolvedConfig.routes ?? []
+type APIWorkerData = Awaited<ReturnType<typeof fetchWorkerConfig>>;
+
+/**
+ * Convert raw API response data into the canonical DeployableConfig format.
+ */
+export function apiResponseToDeployable(
+	apiData: APIWorkerData,
+	name: string
+): DeployableConfig {
+	const flatBindings = convertWorkerMetadataBindingsToFlatBindings(
+		apiData.bindings
 	);
-	const normalizedConfig: Config = {
-		...structuredClone(localResolvedConfig),
-		workers_dev: subdomainValues.workers_dev,
-		preview_urls: subdomainValues.preview_urls,
-		observability: normalizeObservability(localResolvedConfig.observability),
+
+	const triggers: Trigger[] = [];
+
+	triggers.push({
+		type: "workers.dev",
+		enabled: apiData.subdomainStatus.enabled,
+		previews: apiData.subdomainStatus.previews_enabled,
+	});
+
+	for (const route of apiData.routes) {
+		triggers.push({
+			type: "route",
+			pattern: route.pattern,
+			zone_name: route.zone_name,
+		});
+	}
+
+	for (const domain of apiData.customDomains) {
+		triggers.push({
+			type: "route",
+			pattern: domain.hostname as string,
+			zone_name: domain.zone_name,
+			custom_domain: true,
+		});
+	}
+
+	for (const schedule of apiData.cronTriggers.schedules) {
+		triggers.push({ type: "cron", cron: schedule.cron });
+	}
+
+	return {
+		name,
+		env: flatBindings,
+		triggers,
+		compatibilityDate:
+			apiData.serviceEnvMetadata.script.compatibility_date ?? undefined,
+		compatibilityFlags: apiData.serviceEnvMetadata.script.compatibility_flags,
+		tailConsumers:
+			apiData.serviceEnvMetadata.script.tail_consumers ?? undefined,
+		deploy: {
+			observability: normalizeObservability(
+				apiData.serviceEnvMetadata.script.observability
+			),
+			placement: apiData.serviceEnvMetadata.script.placement_mode
+				? { mode: apiData.serviceEnvMetadata.script.placement_mode }
+				: undefined,
+			limits: apiData.serviceEnvMetadata.script.limits,
+		},
 	};
-
-	removeRemoteConfigFieldFromBindings(normalizedConfig);
-
-	// Currently remotely we only get the assets' binding name, so we need remove
-	// everything else, if present, from the local one
-	if (normalizedConfig.assets) {
-		normalizedConfig.assets = {
-			binding: normalizedConfig.assets.binding,
-		};
-	}
-
-	return normalizedConfig;
 }
 
-/**
- * Given a configuration object removes all the `remote` config settings from all the bindings
- * in the configuration (this is used as part of the config normalization since the `remote`
- * key is not present in the remote configuration object)
- *
- * @param normalizedConfig The target configuration object (which gets updated side-effectfully)
- */
-function removeRemoteConfigFieldFromBindings(normalizedConfig: Config): void {
-	for (const bindingField of [
-		"kv_namespaces",
-		"r2_buckets",
-		"d1_databases",
-	] as const) {
-		if (normalizedConfig[bindingField]?.length) {
-			normalizedConfig[bindingField] = normalizedConfig[bindingField].map(
-				({ remote: _, ...binding }) => binding
-			);
-		}
-	}
+// ============================================================================
+// Observability normalization
+// ============================================================================
 
-	if (normalizedConfig.services?.length) {
-		normalizedConfig.services = normalizedConfig.services.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.vpc_services?.length) {
-		normalizedConfig.vpc_services = normalizedConfig.vpc_services.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.workflows?.length) {
-		normalizedConfig.workflows = normalizedConfig.workflows.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.dispatch_namespaces?.length) {
-		normalizedConfig.dispatch_namespaces =
-			normalizedConfig.dispatch_namespaces.map(
-				({ remote: _, ...binding }) => binding
-			);
-	}
-
-	if (normalizedConfig.mtls_certificates?.length) {
-		normalizedConfig.mtls_certificates = normalizedConfig.mtls_certificates.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.pipelines?.length) {
-		normalizedConfig.pipelines = normalizedConfig.pipelines.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.vectorize?.length) {
-		normalizedConfig.vectorize = normalizedConfig.vectorize.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.queues?.producers?.length) {
-		normalizedConfig.queues.producers = normalizedConfig.queues.producers.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	if (normalizedConfig.send_email) {
-		normalizedConfig.send_email = normalizedConfig.send_email.map(
-			({ remote: _, ...binding }) => binding
-		);
-	}
-
-	const singleBindingFields = ["browser", "ai", "images", "media"] as const;
-	for (const singleBindingField of singleBindingFields) {
-		if (
-			normalizedConfig[singleBindingField] &&
-			"remote" in normalizedConfig[singleBindingField]
-		) {
-			delete normalizedConfig[singleBindingField].remote;
-		}
-	}
-}
-
-/**
- * Normalizes an observability config object (either the remote or resolved local one) to a fully filled form, this
- * helps us resolve any inconsistencies between the local and remote default values.
- *
- * @param obs The observability config object to normalize
- * @returns The normalized observability object
- */
 function normalizeObservability(
 	obs: RawConfig["observability"]
-): Config["observability"] {
-	const normalized = structuredClone(obs);
+): Observability {
+	const enabled = obs?.enabled === true;
 
-	const enabled = obs?.enabled === true ? true : false;
-
-	const fullObservabilityDefaults = {
+	const fullDefaults = {
 		enabled,
 		head_sampling_rate: 1,
 		logs: {
@@ -249,21 +216,20 @@ function normalizeObservability(
 		traces: { enabled: false, persist: true, head_sampling_rate: 1 },
 	} as const;
 
-	if (!normalized) {
-		return fullObservabilityDefaults;
+	if (!obs) {
+		return fullDefaults;
 	}
+
+	const normalized = structuredClone(obs);
 
 	const fillUndefinedFields = (
 		target: Record<string, unknown>,
 		defaults: Record<string, unknown>
 	) => {
-		Object.entries(defaults).forEach(([key, value]) => {
+		for (const [key, value] of Object.entries(defaults)) {
 			if (target[key] === undefined) {
 				target[key] = value;
-				return;
-			}
-
-			if (
+			} else if (
 				typeof value === "object" &&
 				value !== null &&
 				typeof target[key] === "object" &&
@@ -274,305 +240,350 @@ function normalizeObservability(
 					value as Record<string, unknown>
 				);
 			}
-		});
+		}
 	};
 
-	fillUndefinedFields(
-		normalized as Record<string, unknown>,
-		fullObservabilityDefaults
-	);
+	fillUndefinedFields(normalized as Record<string, unknown>, fullDefaults);
 
 	return normalized;
 }
 
+// ============================================================================
+// Diff computation
+// ============================================================================
+
+export type ConfigDiff = {
+	diff: Record<string, JsonLike> | null;
+	nonDestructive: boolean;
+};
+
 /**
- * Normalizes a remote config object (or more precisely our representation of it) into an object that can be
- * compared to the local target config.
- *
- * The normalization is comprized of:
- *  - making sure that the various config fields are in the same order
- *  - adding to the remote config object all the non-remote config keys
- *  - removing from the remote config all the default values that in the local config are either not present or undefined
- *
- * @param remoteConfig The remote config object to normalize
- * @param localConfig The target/local (resolved) config object
- * @returns The remote config object normalized and ready to be compared with the local one
+ * Computes the difference between a remote and local DeployableConfig.
  */
-function normalizeRemoteConfigAsResolvedLocal(
-	remoteConfig: RawConfig,
-	localConfig: Config
-): Config {
-	let normalizedRemote = {} as Config;
-
-	// We start by adding all the local configs to the normalized remote config object
-	// in this way we can make sure that local-only configurations are not shown as
-	// differences between local and remote configs
-	Object.entries(localConfig).forEach(([key, value]) => {
-		if (
-			// We want to skip observability since it has a remote default behavior
-			// different from that of wrangler
-			key !== "observability" &&
-			// We want to skip assets since it is a special case, the issue being that
-			// remotely assets configs only include at most the binding name and we
-			// already address that in the local config normalization already
-			key !== "assets"
-		) {
-			(normalizedRemote as unknown as Record<string, unknown>)[key] = value;
-		}
-	});
-
-	// We then override the configs present in the remote config object
-	Object.entries(remoteConfig).forEach(([key, value]) => {
-		if (key !== "main" && value !== undefined) {
-			(normalizedRemote as unknown as Record<string, unknown>)[key] = value;
-		}
-	});
-
-	normalizedRemote.observability = normalizeObservability(
-		normalizedRemote.observability
+export function getRemoteConfigDiff(
+	remoteConfig: DeployableConfig,
+	localConfig: DeployableConfig
+): ConfigDiff {
+	const diff = diffJsonObjects(
+		remoteConfig as unknown as Record<string, JsonLike>,
+		localConfig as unknown as Record<string, JsonLike>
 	);
 
-	// We reorder the remote config so that its ordering follows that
-	// of the local one (this ensures that the diff users see lists
-	// the configuration options in the same order as their config file)
-	normalizedRemote = orderObjectFields(
-		normalizedRemote as unknown as Record<string, unknown>,
-		localConfig as unknown as Record<string, unknown>
-	) as unknown as Config;
-
-	// Reorder binding arrays to match local's order so the diff is intuitive.
-	// Binding array order doesn't matter semantically, but positional diffing
-	// would show spurious changes if the same elements appear in different order.
-	for (const [bindingKey, shouldReorder] of Object.entries(
-		reorderableBindings
-	)) {
-		if (!shouldReorder) {
-			continue;
-		}
-
-		const key = bindingKey as ReorderableKeys<typeof reorderableBindings>;
-
-		// Handle wrapper objects that contain binding arrays as nested properties
-		if (key === "queues") {
-			// Only producers are bindings (accessible from Worker code).
-			// Consumers configure message delivery to the Worker and are
-			// managed through the Queues API, not the Worker bindings API,
-			// so they don't appear in the remote config.
-			if (normalizedRemote.queues?.producers && localConfig.queues?.producers) {
-				normalizedRemote.queues.producers = reorderBindings(
-					normalizedRemote.queues.producers,
-					localConfig.queues.producers
-				);
-			}
-			continue;
-		}
-
-		if (key === "durable_objects") {
-			if (
-				normalizedRemote.durable_objects?.bindings &&
-				localConfig.durable_objects?.bindings
-			) {
-				normalizedRemote.durable_objects.bindings = reorderBindings(
-					normalizedRemote.durable_objects.bindings,
-					localConfig.durable_objects.bindings
-				);
-			}
-			continue;
-		}
-
-		if (key === "logfwdr") {
-			if (normalizedRemote.logfwdr?.bindings && localConfig.logfwdr?.bindings) {
-				normalizedRemote.logfwdr.bindings = reorderBindings(
-					normalizedRemote.logfwdr.bindings,
-					localConfig.logfwdr.bindings
-				);
-			}
-			continue;
-		}
-
-		// Top-level binding arrays
-		reorderConfigBindings(normalizedRemote, localConfig, key);
-	}
-
-	return normalizedRemote;
+	return {
+		diff,
+		nonDestructive: isNonDestructive(diff),
+	};
 }
 
-/**
- * Generates a stable key for a binding object by JSON-serializing it with sorted keys,
- * so that objects with the same properties in different order produce the same key.
- */
-function getBindingKey(obj: unknown): string {
-	return JSON.stringify(obj, (_, v) =>
-		v && typeof v === "object" && !Array.isArray(v)
-			? Object.fromEntries(
-					Object.keys(v)
-						.sort()
-						.map((k) => [k, v[k]])
-				)
-			: v
-	);
-}
+// ============================================================================
+// Patch generation
+// ============================================================================
 
 /**
- * Reorders a remote binding array to match the local array's order.
- * Elements present in both arrays are placed first (in local order),
- * followed by elements only in the remote array.
- *
- * @example
- * ```ts
- * reorderBindings(
- *   [{ binding: "A" }, { binding: "B" }, { binding: "C" }],  // remote
- *   [{ binding: "C" }, { binding: "A" }, { binding: "D" }]   // local
- * )
- * // => [{ binding: "C" }, { binding: "A" }, { binding: "B" }]
- * //    matched C and A are placed in local order, then unmatched B is appended
- * ```
- */
-function reorderBindings<T>(remote: T[], local: T[]): T[] {
-	const remoteByKey = new Map(remote.map((el) => [getBindingKey(el), el]));
-	const used = new Set<string>();
-	const result: T[] = [];
-	for (const binding of local) {
-		const key = getBindingKey(binding);
-		const remoteEl = remoteByKey.get(key);
-		if (remoteEl !== undefined) {
-			result.push(remoteEl);
-			used.add(key);
-		}
-	}
-	for (const binding of remote) {
-		if (!used.has(getBindingKey(binding))) {
-			result.push(binding);
-		}
-	}
-	return result;
-}
-
-/**
- * Reorders a top-level binding array on the remote config to match the local config's order.
- * Uses a generic key parameter so TypeScript can correlate the types of both accesses.
- */
-function reorderConfigBindings<
-	K extends ReorderableKeys<typeof reorderableBindings>,
->(normalizedRemote: Config, localConfig: Config, key: K): void {
-	const remoteArr = normalizedRemote[key];
-	const localArr = localConfig[key];
-	if (Array.isArray(remoteArr) && Array.isArray(localArr)) {
-		normalizedRemote[key] = reorderBindings(remoteArr, localArr) as Config[K];
-	}
-}
-
-/**
- * This function reorders the fields of a given object so that they follow a given target object.
- * All the fields of the given object not present in the target object will be ordered last.
- *
- * Note: this function also recursively reorders the fields of nested objects
- *
- * For example:
- *  orderObjectFields(
- *    {
- *      d: ''
- *      b: '',
- *      a: '',
- *      e: '',
- *      f: '',
- *    },
- *    {
- *      a: '',
- *      b: '',
- *      c: '',
- *      d: '',
- *    }
- * 	) === {
- *    a: '', // `a` and `b` are the first two fields of the target object, so they go first
- *    b: '',
- *    // the source object doesn't have a `c` field
- *    d: '', // `d` is the next value present in the target object
- *    e: '', // `e` and `f` are not in the target object so they go last
- *    f: '',
- *  }
- *
- * @param source The source object which fields should be ordered
- * @param target The target object which ordering should be followed
- * @returns The source object with its fields reordered
- */
-function orderObjectFields<T extends Record<string, unknown>>(
-	source: T,
-	target: Record<string, unknown>
-): T {
-	const targetKeysIndexesMap = Object.fromEntries(
-		Object.keys(target).map((key, i) => [key, i])
-	);
-
-	const orderedSource = Object.fromEntries(
-		Object.entries(source).sort(([keyA], [keyB]) => {
-			if (keyA in target && !(keyB in target)) {
-				return -1;
-			}
-
-			if (!(keyA in target) && keyB in target) {
-				return 1;
-			}
-
-			if (!(keyA in target) && !(keyB in target)) {
-				return 0;
-			}
-
-			return targetKeysIndexesMap[keyA] - targetKeysIndexesMap[keyB];
-		})
-	) as T;
-
-	for (const [key, value] of Object.entries(orderedSource)) {
-		if (
-			typeof value === "object" &&
-			value !== null &&
-			!Array.isArray(value) &&
-			typeof target[key] === "object" &&
-			target[key] !== null &&
-			!Array.isArray(target[key])
-		) {
-			(orderedSource as Record<string, unknown>)[key] = orderObjectFields(
-				value as Record<string, unknown>,
-				target[key] as Record<string, unknown>
-			);
-		}
-	}
-
-	return orderedSource;
-}
-
-/**
- * Given a config diff generates a patch object that can be passed to `experimental_patchConfig` to revert the
- * changes in the config object that are described by the config diff.
- *
- * If the config is for a specific target environment, only the environment config object will be targeted for the patch.
- *
- * @param configDiff The target config diff
- * @param targetEnvironment the target environment if any
- * @returns The patch object to pass to `experimental_patchConfig` to revert the changes
+ * Extract old/remote values from a diff to produce a patch object.
+ * The patch is in DeployableConfig shape (same structure as the diff input).
  */
 export function getConfigPatch(
 	configDiff: ConfigDiff["diff"],
 	targetEnvironment?: string | undefined
-): RawConfig {
-	const patchObj: RawConfig = {};
-
-	populateConfigPatch(
-		configDiff,
-		patchObj as Record<string, JsonLike>,
-		targetEnvironment
-	);
-
+): Record<string, JsonLike> {
+	const patchObj: Record<string, JsonLike> = {};
+	populateConfigPatch(configDiff, patchObj, targetEnvironment);
 	return patchObj;
 }
 
 /**
- * Recursive call for `getConfigPatch`, it side-effectfully populates the patch object at the current level
+ * Convert a DeployableConfig-shaped patch into a RawConfig patch suitable
+ * for `experimental_patchConfig` (writing back to wrangler.json/jsonc).
  *
- * @param diff The current section of the config diff that is being analyzed
- * @param patchObj The current section of the patch object that is being populated
- * @param targetEnvironment the target environment if any
+ * @param patch The DeployableConfig-shaped patch from getConfigPatch
+ * @param remoteBindings Full remote bindings for type lookup on partial patches
  */
+export function convertPatchToRawConfig(
+	patch: Record<string, JsonLike>,
+	remoteBindings: Record<string, Binding>
+): RawConfig {
+	const rawConfig: RawConfig = {};
+
+	// Convert env (flat bindings) → grouped config fields
+	if (patch.env && typeof patch.env === "object" && !Array.isArray(patch.env)) {
+		const envPatch = patch.env as Record<string, Record<string, unknown>>;
+		for (const [bindingName, partialBinding] of Object.entries(envPatch)) {
+			const fullBinding = remoteBindings[bindingName];
+			const bindingType =
+				fullBinding?.type ?? (partialBinding as Record<string, unknown>).type;
+			if (typeof bindingType === "string") {
+				addBindingToRawConfig(
+					rawConfig,
+					bindingName,
+					bindingType,
+					partialBinding
+				);
+			}
+		}
+	}
+
+	// Convert triggers → routes, workers_dev, preview_urls, triggers.crons
+	if (Array.isArray(patch.triggers)) {
+		for (const trigger of patch.triggers) {
+			if (!trigger || typeof trigger !== "object") {
+				continue;
+			}
+			const t = trigger as Record<string, unknown>;
+			if (t.type === "route") {
+				rawConfig.routes ??= [];
+				const { type: _, ...rest } = t;
+				if (Object.keys(rest).length === 1 && "pattern" in rest) {
+					(rawConfig.routes as Route[]).push(rest.pattern as string);
+				} else {
+					(rawConfig.routes as Route[]).push(rest as Route);
+				}
+			} else if (t.type === "cron") {
+				rawConfig.triggers ??= { crons: [] };
+				rawConfig.triggers.crons ??= [];
+				rawConfig.triggers.crons.push(t.cron as string);
+			} else if (t.type === "workers.dev") {
+				rawConfig.workers_dev = t.enabled as boolean;
+				rawConfig.preview_urls = t.previews as boolean;
+			}
+		}
+	}
+
+	// Flatten deploy → top-level
+	if (
+		patch.deploy &&
+		typeof patch.deploy === "object" &&
+		!Array.isArray(patch.deploy)
+	) {
+		const deploy = patch.deploy as Record<string, unknown>;
+		if (deploy.observability !== undefined) {
+			rawConfig.observability = deploy.observability as Observability;
+		}
+		if (deploy.placement !== undefined) {
+			rawConfig.placement = deploy.placement as Config["placement"];
+		}
+		if (deploy.limits !== undefined) {
+			rawConfig.limits = deploy.limits as Config["limits"];
+		}
+	}
+
+	// camelCase → snake_case
+	if (patch.compatibilityDate !== undefined) {
+		rawConfig.compatibility_date = patch.compatibilityDate as string;
+	}
+	if (patch.compatibilityFlags !== undefined) {
+		rawConfig.compatibility_flags = patch.compatibilityFlags as string[];
+	}
+	if (patch.tailConsumers !== undefined) {
+		rawConfig.tail_consumers =
+			patch.tailConsumers as unknown as CfTailConsumer[];
+	}
+	if (patch.name !== undefined) {
+		rawConfig.name = patch.name as string;
+	}
+
+	return rawConfig;
+}
+
+// ============================================================================
+// Binding → RawConfig grouping (inverse of convertConfigToBindings)
+// ============================================================================
+
+function addBindingToRawConfig(
+	config: RawConfig,
+	name: string,
+	type: string,
+	fields: Record<string, unknown>
+): void {
+	// Strip `type` from the fields — it's used for routing, not stored in config
+	const { type: _, ...rest } = fields;
+
+	switch (type) {
+		case "plain_text":
+		case "json":
+			config.vars ??= {};
+			config.vars[name] = rest.value as string;
+			break;
+		case "kv_namespace":
+			config.kv_namespaces ??= [];
+			config.kv_namespaces.push({
+				binding: name,
+				...rest,
+			} as (typeof config.kv_namespaces)[number]);
+			break;
+		case "d1":
+			config.d1_databases ??= [];
+			config.d1_databases.push({
+				binding: name,
+				...rest,
+			} as (typeof config.d1_databases)[number]);
+			break;
+		case "r2_bucket":
+			config.r2_buckets ??= [];
+			config.r2_buckets.push({
+				binding: name,
+				...rest,
+			} as (typeof config.r2_buckets)[number]);
+			break;
+		case "service":
+			config.services ??= [];
+			config.services.push({
+				binding: name,
+				...rest,
+			} as (typeof config.services)[number]);
+			break;
+		case "queue":
+			config.queues ??= {};
+			config.queues.producers ??= [];
+			config.queues.producers.push({
+				binding: name,
+				queue: (rest as Record<string, unknown>).queue_name as string,
+				...rest,
+			} as NonNullable<typeof config.queues.producers>[number]);
+			break;
+		case "durable_object_namespace":
+			config.durable_objects ??= { bindings: [] };
+			config.durable_objects.bindings.push({
+				name,
+				...rest,
+			} as (typeof config.durable_objects.bindings)[number]);
+			break;
+		case "workflow":
+			config.workflows ??= [];
+			config.workflows.push({
+				binding: name,
+				...rest,
+			} as (typeof config.workflows)[number]);
+			break;
+		case "vectorize":
+			config.vectorize ??= [];
+			config.vectorize.push({
+				binding: name,
+				...rest,
+			} as (typeof config.vectorize)[number]);
+			break;
+		case "hyperdrive":
+			config.hyperdrive ??= [];
+			config.hyperdrive.push({
+				binding: name,
+				...rest,
+			} as (typeof config.hyperdrive)[number]);
+			break;
+		case "analytics_engine":
+			config.analytics_engine_datasets ??= [];
+			config.analytics_engine_datasets.push({
+				binding: name,
+				...rest,
+			} as (typeof config.analytics_engine_datasets)[number]);
+			break;
+		case "dispatch_namespace":
+			config.dispatch_namespaces ??= [];
+			config.dispatch_namespaces.push({
+				binding: name,
+				...rest,
+			} as (typeof config.dispatch_namespaces)[number]);
+			break;
+		case "mtls_certificate":
+			config.mtls_certificates ??= [];
+			config.mtls_certificates.push({
+				binding: name,
+				...rest,
+			} as (typeof config.mtls_certificates)[number]);
+			break;
+		case "pipeline":
+			config.pipelines ??= [];
+			config.pipelines.push({
+				binding: name,
+				...rest,
+			} as (typeof config.pipelines)[number]);
+			break;
+		case "secrets_store_secret":
+			config.secrets_store_secrets ??= [];
+			config.secrets_store_secrets.push({
+				binding: name,
+				...rest,
+			} as (typeof config.secrets_store_secrets)[number]);
+			break;
+		case "send_email":
+			config.send_email ??= [];
+			config.send_email.push({
+				name,
+				...rest,
+			} as (typeof config.send_email)[number]);
+			break;
+		case "logfwdr":
+			config.logfwdr ??= { bindings: [] };
+			config.logfwdr.bindings.push({
+				name,
+				...rest,
+			} as (typeof config.logfwdr.bindings)[number]);
+			break;
+		case "ratelimit":
+			config.ratelimits ??= [];
+			config.ratelimits.push({
+				name,
+				...rest,
+			} as (typeof config.ratelimits)[number]);
+			break;
+		case "unsafe_hello_world":
+			config.unsafe_hello_world ??= [];
+			config.unsafe_hello_world.push({
+				binding: name,
+				...rest,
+			} as (typeof config.unsafe_hello_world)[number]);
+			break;
+		case "worker_loader":
+			config.worker_loaders ??= [];
+			config.worker_loaders.push({
+				binding: name,
+				...rest,
+			} as (typeof config.worker_loaders)[number]);
+			break;
+		case "vpc_service":
+			config.vpc_services ??= [];
+			config.vpc_services.push({
+				binding: name,
+				...rest,
+			} as (typeof config.vpc_services)[number]);
+			break;
+		case "browser":
+			config.browser = { binding: name, ...rest } as typeof config.browser;
+			break;
+		case "ai":
+			config.ai = { binding: name, ...rest } as typeof config.ai;
+			break;
+		case "images":
+			config.images = { binding: name, ...rest } as typeof config.images;
+			break;
+		case "media":
+			config.media = { binding: name, ...rest } as typeof config.media;
+			break;
+		case "version_metadata":
+			config.version_metadata = {
+				binding: name,
+			} as typeof config.version_metadata;
+			break;
+		case "assets":
+			config.assets = { binding: name } as typeof config.assets;
+			break;
+		default:
+			if (type.startsWith("unsafe_")) {
+				config.unsafe ??= {};
+				config.unsafe.bindings ??= [];
+				config.unsafe.bindings.push({
+					name,
+					type: type.replace("unsafe_", ""),
+					...rest,
+				} as (typeof config.unsafe.bindings)[number]);
+			}
+			break;
+	}
+}
+
+// ============================================================================
+// Patch extraction helpers (generic diff walker)
+// ============================================================================
+
 function populateConfigPatch(
 	diff: JsonLike,
 	patchObj: Record<string, JsonLike> | JsonLike[],
@@ -583,25 +594,15 @@ function populateConfigPatch(
 	}
 
 	if (Array.isArray(diff)) {
-		// This is a recursive call since we're populating the
-		// patchObj we know that it is an array
 		assert(Array.isArray(patchObj));
 		return populateConfigPatchArray(diff, patchObj);
 	}
 
-	// We know that patchObj is not an array here
 	assert(!Array.isArray(patchObj));
 	return populateConfigPatchObject(diff, patchObj, targetEnvironment);
 }
 
-/**
- * Recursive call for `getConfigPatch`, it side-effectfully populates the array present at the config patch level
- *
- * @param diff The current section of the config diff that is being analyzed
- * @param patchArray The current section of the patch object that is being populated
- */
 function populateConfigPatchArray(diff: JsonLike[], patchArray: JsonLike[]) {
-	// We create a temporary array since removed elements should be pushed back at the end
 	const elementsToAppend: JsonLike[] = [];
 
 	Object.values(diff).forEach((element) => {
@@ -610,8 +611,6 @@ function populateConfigPatchArray(diff: JsonLike[], patchArray: JsonLike[]) {
 		}
 
 		if (element.length === 1 && element[0] === " ") {
-			// An array with a single element equal to a simple space indicates
-			// that the element hasn't been modified
 			patchArray.push({});
 			return;
 		}
@@ -633,13 +632,6 @@ function populateConfigPatchArray(diff: JsonLike[], patchArray: JsonLike[]) {
 	elementsToAppend.forEach((el) => patchArray.push(el));
 }
 
-/**
- * Recursive call for `getConfigPatch`, it side-effectfully populates the object present at the config patch level
- *
- * @param diff The current section of the config diff that is being analyzed
- * @param patchObj The current section of the patch object that is being populated
- * @param targetEnvironment the target environment if any
- */
 function populateConfigPatchObject(
 	diff: { [id: string]: JsonLike },
 	patchObj: Record<string, JsonLike>,
@@ -692,9 +684,6 @@ function populateConfigPatchObject(
 					(targetEnvironment
 						? getEnvObj(targetEnvironment)[key]
 						: patchObj[key]) as Record<string, JsonLike> | JsonLike[]
-					// Note: we are not passing the target environment since in the recursive calls
-					//       we are already one level deep and dealing with the environment specific
-					//       patch object
 				);
 				return;
 			}

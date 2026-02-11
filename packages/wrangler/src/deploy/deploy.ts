@@ -60,7 +60,7 @@ import {
 	maybeRetrieveFileSourceMap,
 } from "../sourcemap";
 import triggersDeploy from "../triggers/deploy";
-import { downloadWorkerConfig } from "../utils/download-worker-config";
+import { fetchWorkerConfig } from "../utils/download-worker-config";
 import { helpIfErrorIsSizeOrScriptStartup } from "../utils/friendly-validator-errors";
 import { parseConfigPlacement } from "../utils/placement";
 import { printBindings } from "../utils/print-bindings";
@@ -74,7 +74,13 @@ import { confirmLatestDeploymentOverwrite } from "../versions/deploy";
 import { getZoneForRoute } from "../zones";
 import { checkRemoteSecretsOverride } from "./check-remote-secrets-override";
 import { checkWorkflowConflicts } from "./check-workflow-conflicts";
-import { getConfigPatch, getRemoteConfigDiff } from "./config-diffs";
+import {
+	apiResponseToDeployable,
+	configToDeployable,
+	convertPatchToRawConfig,
+	getConfigPatch,
+	getRemoteConfigDiff,
+} from "./config-diffs";
 import type { StartDevWorkerInput } from "../api/startDevWorker/types";
 import type { AssetsOptions } from "../assets";
 import type { Entry } from "../deployment-bundle/entry";
@@ -89,7 +95,6 @@ import type {
 	ComplianceConfig,
 	Config,
 	CustomDomainRoute,
-	RawConfig,
 	Route,
 	ZoneIdRoute,
 	ZoneNameRoute,
@@ -461,18 +466,18 @@ export default async function deploy(props: Props): Promise<{
 			tags = script.tags ?? tags;
 
 			if (script.last_deployed_from === "dash") {
-				const remoteWorkerConfig = await downloadWorkerConfig(
+				const apiData = await fetchWorkerConfig(
+					accountId,
 					name,
-					serviceMetaData.default_environment.environment,
-					entry.file,
-					accountId
+					serviceMetaData.default_environment.environment
 				);
+				const remoteDeployable = apiResponseToDeployable(apiData, name);
+				const localDeployable = configToDeployable(config, allDeploymentRoutes);
 
-				const configDiff = getRemoteConfigDiff(remoteWorkerConfig, {
-					...config,
-					// We also want to include all the routes used for deployment
-					routes: allDeploymentRoutes,
-				});
+				const configDiff = getRemoteConfigDiff(
+					remoteDeployable,
+					localDeployable
+				);
 
 				// If there are only additive changes (or no changes at all) there should be no problem,
 				// just using the local config (and override the remote one) should be totally fine
@@ -496,14 +501,14 @@ export default async function deploy(props: Props): Promise<{
 									}
 								)
 							) {
-								const patchObj: RawConfig = getConfigPatch(
-									configDiff.diff,
-									props.env
+								const rawPatch = convertPatchToRawConfig(
+									getConfigPatch(configDiff.diff, props.env),
+									remoteDeployable.env ?? {}
 								);
 
 								experimental_patchConfig(
 									config.userConfigPath,
-									patchObj,
+									rawPatch,
 									false
 								);
 							}

@@ -267,7 +267,7 @@ export const deployCommand = createCommand({
 			);
 		}
 	},
-	async handler(args, { config }) {
+	async handler(args, { config, resolvedBindings }) {
 		const shouldRunAutoConfig =
 			args.experimentalAutoconfig &&
 			// If there is a positional parameter or an assets directory specified via --assets then

@@ -643,7 +643,15 @@ parameter in module format Workers.
 
 - `browserRendering: BrowserRenderingOptions`
 
-#### Analytics Engine, Sending Email, Vectorize and Workers for Platforms
+#### Analytics Engine
+
+- `analyticsEngineDatasets?: Record<string, { dataset: string }>`
+
+  Record mapping binding name to Analytics Engine dataset configuration to
+  inject as `AnalyticsEngineDataset` bindings into this Worker. Note that
+  `writeDataPoint()` calls are no-ops in local development.
+
+#### Sending Email, Vectorize and Workers for Platforms
 
 _Not yet supported_
 
@@ -821,7 +829,12 @@ Options shared between all Workers/"nanoservices".
 
 Where to persist data stored in Workflows. See docs for `Persistence`.
 
-#### Analytics Engine, Sending Email, Vectorize, Workers AI and Workers for Platforms
+- `analyticsEngineDatasetsPersist?: Persistence`
+
+  Where to persist data stored in Analytics Engine datasets. See docs for
+  `Persistence`.
+
+#### Sending Email, Vectorize, Workers AI and Workers for Platforms
 
 _Not yet supported_
 

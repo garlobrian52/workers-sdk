@@ -63,7 +63,7 @@ describe("tail", () => {
 		});
 		it("warns about durable object restarts for tty", async () => {
 			setIsTTY(true);
-			const api = mockWebsocketAPIs();
+			const api = mockWebsocketAPIs(undefined, false, "durable-object--websocket--response");
 			expect(api.requests.creation.length).toStrictEqual(0);
 			await runWrangler("tail durable-object--websocket--response");
 			expect(std.out).toMatchInlineSnapshot(`""`);

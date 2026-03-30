@@ -77,7 +77,7 @@ export async function fetchScriptContent(
 	if (usesModules && contentType) {
 		const form = await response.formData();
 		const entries = Array.from(form.entries());
-		return entries.map((e) => e[1]).join("\n");
+		return (await Promise.all(entries.map(([, value]) => (typeof value === "string" ? value : value.text())))).join("\n");
 	} else {
 		return await response.text();
 	}
